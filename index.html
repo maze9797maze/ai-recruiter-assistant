@@ -2323,19 +2323,23 @@ async function syncPush(){
 // 按 id 合并两份数组（jobs / candidates 共用）：同 id 取 updatedAt 较新者，墓碑防删除复活
 function mergeById(localArr, cloudArr, tombstoneMap){
   const byId = {};
-  localArr.forEach(x=>{ byId[x.id] = x; });
-  cloudArr.forEach(c=>{
+  (localArr||[]).forEach(x=>{ if(x && x.id) byId[x.id] = x; });
+  (cloudArr||[]).forEach(c=>{
+    if(!c || !c.id) return;
     const local = byId[c.id];
     if(!local){
-      const delAt = (tombstoneMap && tombstoneMap[c.id]) || 0;
-      if(!(delAt >= (c.updatedAt || c.createdAt || 0))) byId[c.id] = c;
+      byId[c.id] = c;
     } else {
       const lv = local.updatedAt || local.createdAt || 0;
       const cv = c.updatedAt || c.createdAt || 0;
       if(cv > lv) byId[c.id] = c;
     }
   });
-  return Object.values(byId);
+  // 墓碑过滤：deletedAt >= updatedAt 的项丢弃（对两端已存在的项同样生效，删除不复活）
+  return Object.values(byId).filter(x=>{
+    const delAt = (tombstoneMap && tombstoneMap[x.id]) || 0;
+    return !(delAt >= (x.updatedAt || x.createdAt || 0));
+  });
 }
 
 async function syncReconcile(){
@@ -2346,14 +2350,15 @@ async function syncReconcile(){
     if(!r || !r.ok) return;
     const localTomb = loadTombstones();
     const cloudTomb = (r.tombstones && typeof r.tombstones==='object') ? r.tombstones : {jobs:{},candidates:{}};
-    const mergedJobs = mergeById(loadJobs(), r.jobs || [], localTomb.jobs);
-    const mergedCands = mergeById(loadCandidates(), r.candidates || [], localTomb.candidates);
-    // 墓碑取两边最大 deletedAt 合并
+    // 墓碑取两边最大 deletedAt 合并（先合并，再用于过滤两端已存在的项）
     const tomb = { jobs:{}, candidates:{} };
     const lj = localTomb.jobs || {}, cj = cloudTomb.jobs || {};
     const lc = localTomb.candidates || {}, cc = cloudTomb.candidates || {};
     Object.keys(Object.assign({}, lj, cj)).forEach(id=>{ tomb.jobs[id] = Math.max(lj[id]||0, cj[id]||0); });
     Object.keys(Object.assign({}, lc, cc)).forEach(id=>{ tomb.candidates[id] = Math.max(lc[id]||0, cc[id]||0); });
+
+    const mergedJobs = mergeById(loadJobs(), r.jobs || [], tomb.jobs);
+    const mergedCands = mergeById(loadCandidates(), r.candidates || [], tomb.candidates);
 
     localStorage.setItem('jobs', JSON.stringify(mergedJobs));
     localStorage.setItem('jobs_updated_at', String(Date.now()));

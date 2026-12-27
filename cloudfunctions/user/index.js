@@ -67,15 +67,18 @@ function mergeById(localArr, cloudArr, tombstoneMap) {
     if (!c || !c.id) return;
     const local = byId[c.id];
     if (!local) {
-      const delAt = (tombstoneMap && tombstoneMap[c.id]) || 0;
-      if (!(delAt >= (c.updatedAt || c.createdAt || 0))) byId[c.id] = c;
+      byId[c.id] = c;
     } else {
       const lv = local.updatedAt || local.createdAt || 0;
       const cv = c.updatedAt || c.createdAt || 0;
       if (cv > lv) byId[c.id] = c;
     }
   });
-  return Object.values(byId);
+  // 墓碑过滤：deletedAt >= updatedAt 的项丢弃（对两端已存在的项同样生效，删除不复活）
+  return Object.values(byId).filter(x => {
+    const delAt = (tombstoneMap && tombstoneMap[x.id]) || 0;
+    return !(delAt >= (x.updatedAt || x.createdAt || 0));
+  });
 }
 
 function mergeTomb(a, b) {
