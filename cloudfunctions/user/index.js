@@ -14,7 +14,8 @@ function fileID(path) {
 
 async function readJSON(path) {
   try {
-    const res = await app.downloadFile({ fileID: fileID(path) });
+    // urlType: 'COS_URL' 直连 COS，绕开云存储 CDN 缓存，否则覆盖后立即读会拿到旧内容
+    const res = await app.downloadFile({ fileID: fileID(path), urlType: 'COS_URL' });
     const buf = res && res.fileContent;
     if (!buf) return null;
     return JSON.parse(Buffer.isBuffer(buf) ? buf.toString('utf8') : String(buf));
@@ -24,10 +25,19 @@ async function readJSON(path) {
 }
 
 async function writeJSON(path, obj) {
-  await app.uploadFile({
-    cloudPath: path,
-    fileContent: Buffer.from(JSON.stringify(obj), 'utf8')
-  });
+  const buf = Buffer.from(JSON.stringify(obj), 'utf8');
+  // 云存储 uploadFile 不会覆盖已存在的同名对象：先写到唯一临时目录（保持同名 basename），
+  // 再用 copyFile 的 overwrite 覆盖目标，规避「第一次写入后内容冻结」的问题
+  const dir = path.slice(0, path.lastIndexOf('/') + 1);
+  const base = path.slice(path.lastIndexOf('/') + 1);
+  const tmp = `${dir}.tmp-${Date.now()}-${Math.random().toString(36).slice(2)}/${base}`;
+  await app.uploadFile({ cloudPath: tmp, fileContent: buf });
+  try {
+    await app.copyFile({ fileList: [{ srcPath: tmp, dstPath: path, overwrite: true, removeOriginal: true }] });
+  } catch (e) {
+    await removeFile(tmp);
+    throw e;
+  }
 }
 
 async function removeFile(path) {
@@ -47,6 +57,34 @@ async function getSession(token) {
 
 function hashPassword(password, salt) {
   return crypto.scryptSync(password, salt, 64).toString('hex');
+}
+
+// 按 id 合并两份数组：同 id 取 updatedAt 较新者，墓碑防删除复活
+function mergeById(localArr, cloudArr, tombstoneMap) {
+  const byId = {};
+  (localArr || []).forEach(x => { if (x && x.id) byId[x.id] = x; });
+  (cloudArr || []).forEach(c => {
+    if (!c || !c.id) return;
+    const local = byId[c.id];
+    if (!local) {
+      const delAt = (tombstoneMap && tombstoneMap[c.id]) || 0;
+      if (!(delAt >= (c.updatedAt || c.createdAt || 0))) byId[c.id] = c;
+    } else {
+      const lv = local.updatedAt || local.createdAt || 0;
+      const cv = c.updatedAt || c.createdAt || 0;
+      if (cv > lv) byId[c.id] = c;
+    }
+  });
+  return Object.values(byId);
+}
+
+function mergeTomb(a, b) {
+  const out = {};
+  const keys = {};
+  Object.keys(a || {}).forEach(k => { keys[k] = 1; });
+  Object.keys(b || {}).forEach(k => { keys[k] = 1; });
+  Object.keys(keys).forEach(k => { out[k] = Math.max((a && a[k]) || 0, (b && b[k]) || 0); });
+  return out;
 }
 
 function validUsername(u) {
@@ -109,10 +147,22 @@ async function handle(action, input) {
       const jobs = Array.isArray(input.jobs) ? input.jobs : [];
       const candidates = Array.isArray(input.candidates) ? input.candidates : [];
       const tombstones = (input.tombstones && typeof input.tombstones === 'object') ? input.tombstones : {jobs:{},candidates:{}};
+
+      // 服务端合并：先读现有数据，按 id 取 updatedAt 较新者，避免整份覆盖导致两端互相覆盖
+      const existing = await readJSON(`acc/userdata/${s.username}.json`);
+      const curJobs = (existing && Array.isArray(existing.jobs)) ? existing.jobs : [];
+      const curCands = (existing && Array.isArray(existing.candidates)) ? existing.candidates : [];
+      const curTomb = (existing && existing.tombstones && typeof existing.tombstones === 'object') ? existing.tombstones : {jobs:{},candidates:{}};
+
+      const mergedTombJobs = mergeTomb(curTomb.jobs, tombstones.jobs);
+      const mergedTombCands = mergeTomb(curTomb.candidates, tombstones.candidates);
+      const mergedJobs = mergeById(curJobs, jobs, mergedTombJobs);
+      const mergedCands = mergeById(curCands, candidates, mergedTombCands);
+
       await writeJSON(`acc/userdata/${s.username}.json`, {
-        jobs,
-        candidates,
-        tombstones,
+        jobs: mergedJobs,
+        candidates: mergedCands,
+        tombstones: { jobs: mergedTombJobs, candidates: mergedTombCands },
         updatedAt: input.updatedAt || Date.now()
       });
       return { ok: true };
