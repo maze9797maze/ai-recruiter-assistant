@@ -186,6 +186,24 @@
   .cand-unread{border-left:3px solid var(--primary)}
   .job-card-select{cursor:default}
   .job-card-select:hover{box-shadow:none}
+  /* 候选人跟进 */
+  .stage-chip{font-size:13px;padding:6px 14px;border-radius:20px;border:1px solid var(--border);background:rgba(255,255,255,.4);color:var(--muted);cursor:pointer;transition:all .15s}
+  .stage-chip:hover{border-color:var(--primary);color:var(--primary)}
+  .stage-chip.on{color:#fff;border-color:transparent;font-weight:600}
+  .stage-chip.on[data-stage="new"]{background:#94a3b8}
+  .stage-chip.on[data-stage="contacted"]{background:#3b82f6}
+  .stage-chip.on[data-stage="interview"]{background:var(--amber)}
+  .stage-chip.on[data-stage="offer"]{background:var(--green)}
+  .stage-chip.on[data-stage="hired"]{background:#0891b2}
+  .stage-chip.on[data-stage="rejected"]{background:var(--red)}
+  .followup-row{display:flex;gap:8px;align-items:center;padding:8px 0;border-bottom:1px solid rgba(255,255,255,.55);font-size:13px}
+  .followup-row:last-child{border-bottom:none}
+  .followup-row .f-text{flex:1;min-width:0;overflow-wrap:break-word}
+  .followup-sub{font-size:12px;color:var(--muted)}
+  .tag-chip{display:inline-flex;align-items:center;gap:4px;background:rgba(240,249,255,.85);color:#0369a1;border-radius:20px;padding:3px 10px;font-size:13px;margin:3px 4px 3px 0}
+  .tag-chip .tag-x{cursor:pointer;opacity:.6}
+  .tag-chip .tag-x:hover{opacity:1}
+  .followup-empty{border:1px dashed var(--border);border-radius:12px;padding:18px;text-align:center;color:var(--muted);font-size:14px}
 </style>
 </head>
 <body>
@@ -196,6 +214,7 @@
     <span id="nav-sync-status" style="font-size:12px;color:var(--muted);margin-right:4px"></span>
     <button class="btn-ghost btn-sm" id="nav-account-btn" onclick="onAccountClick()">登录</button>
     <button class="btn-ghost btn-sm" onclick="openSettings()">⚙ 设置</button>
+    <button class="btn-ghost btn-sm" onclick="goFollowup()">📋 跟进</button>
     <button class="btn-primary btn-sm" onclick="goNew()">＋ 新建岗位</button>
   </div>
 </div>
@@ -379,6 +398,22 @@
   </div>
 </div>
 
+<!-- 页面6 候选人跟进（独立列表） -->
+<div class="page" id="page-followup">
+  <button class="btn-ghost btn-sm" onclick="goHome()" style="margin-bottom:16px">← 返回工作台</button>
+  <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px">
+    <h1 style="margin:0">候选人跟进</h1>
+    <span class="sub" id="followup-count" style="margin:0"></span>
+  </div>
+  <div id="followup-list"></div>
+</div>
+
+<!-- 页面7 候选人跟进详情 -->
+<div class="page" id="page-followup-detail">
+  <button class="btn-ghost btn-sm" onclick="goFollowup()" style="margin-bottom:16px">← 返回跟进列表</button>
+  <div class="card" id="followup-detail-body"></div>
+</div>
+
 <!-- 设置弹窗 -->
 <div class="modal-bg" id="modal-settings">
   <div class="modal">
@@ -454,7 +489,7 @@ function toggleCard(head){
   if(arrow) arrow.textContent = open ? '▾' : '▸';
 }
 
-let state = { currentJobId:null, currentBatchId:null, currentIvId:null, resumes:[], results:[], detailIndex:-1, mode:'', selectMode:false, selectIds:[] };
+let state = { currentJobId:null, currentBatchId:null, currentIvId:null, resumes:[], results:[], detailIndex:-1, currentCandidateId:null, mode:'', selectMode:false, selectIds:[] };
 let uploadedFiles = [];
 const DEFAULT_PROXY = '';
 
@@ -470,6 +505,119 @@ function saveJobs(jobs){
   }
 }
 function getJob(id){ return loadJobs().find(j=>j.id===id); }
+
+/* ===== 候选人档案 ===== */
+const STAGES = ['new','contacted','interview','offer','hired','rejected'];
+const STAGE_LABEL = { new:'待联系', contacted:'已联系', interview:'面试中', offer:'已Offer', hired:'已入职', rejected:'已淘汰' };
+function loadCandidates(){ return JSON.parse(localStorage.getItem('candidates')||'[]'); }
+function saveCandidates(cands){
+  try{
+    localStorage.setItem('candidates', JSON.stringify(cands));
+    localStorage.setItem('candidates_updated_at', String(Date.now()));
+    debouncedSyncPush();
+  }catch(e){
+    toast('存储空间不足，候选人数据未保存');
+  }
+}
+function candidatesUpdatedAt(){ return parseInt(localStorage.getItem('candidates_updated_at')||'0', 10)||0; }
+function loadTombstones(){ try{ return JSON.parse(localStorage.getItem('tombstones')||'{"jobs":{},"candidates":{}}'); }catch(e){ return {jobs:{},candidates:{}}; } }
+function saveTombstones(t){ try{ localStorage.setItem('tombstones', JSON.stringify(t)); }catch(e){} }
+function touchJob(job){ job.updatedAt = Date.now(); }
+function candKey(r){ return (r.candidateId || 'n:'+(r.name||'').trim()); }
+
+/* ===== 候选人建档 / 迁移 ===== */
+function mapStage(status){ return status==='pass' ? 'rejected' : 'new'; }
+function parseContacts(candidateId, text){
+  const c = { email:'', phone:'' };
+  if(candidateId && candidateId.indexOf('e:')===0) c.email = candidateId.slice(2);
+  if(candidateId && candidateId.indexOf('p:')===0) c.phone = candidateId.slice(2);
+  if(!c.email){ const m = (text||'').match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/); if(m) c.email = m[0]; }
+  if(!c.phone){ const m = (text||'').match(/1[3-9]\d{9}/); if(m) c.phone = m[0]; }
+  return c;
+}
+function mergeContacts(a, b){ return { email: a.email || b.email, phone: a.phone || b.phone }; }
+function getCandidateForResult(r){
+  const key = candKey(r);
+  return loadCandidates().find(c=>c.key===key) || null;
+}
+// 落批次后，把这一批的候选人 upsert 进档案（跨岗位/批次去重聚合）
+function upsertCandidates(results, job, batch){
+  const cands = loadCandidates();
+  const now = Date.now();
+  results.forEach(r=>{
+    const key = candKey(r);
+    let c = cands.find(x=>x.key===key);
+    const src = { jobId:job.id, jobName:job.name, batchId:batch.id, batchTime:batch.createdAt, score:r.score, comment:r.comment, status:r.status||'' };
+    if(!c){
+      c = { id:uid(), key, name:r.name, candidateId:r.candidateId||'', contacts:parseContacts(r.candidateId, r.text||''),
+            status:mapStage(r.status), tags:[], notes:[], interviews:[], reminderAt:0,
+            sources:[src], latest:{score:r.score, comment:r.comment, summary:(r.text||'').slice(0,200), ts:batch.createdAt, jobId:job.id, jobName:job.name},
+            createdAt:batch.createdAt, updatedAt:now };
+      cands.push(c);
+    } else {
+      c.name = r.name || c.name;
+      if(r.candidateId && !c.candidateId){ c.candidateId = r.candidateId; c.key = key; }
+      if(r.candidateId) c.contacts = mergeContacts(c.contacts, parseContacts(r.candidateId, r.text||''));
+      c.sources.push(src);
+      if(batch.createdAt > (c.latest.ts||0)) c.latest = {score:r.score, comment:r.comment, summary:(r.text||'').slice(0,200), ts:batch.createdAt, jobId:job.id, jobName:job.name};
+      c.updatedAt = now;
+    }
+  });
+  saveCandidates(cands);
+  return cands;
+}
+// 老用户首次加载：从历史批次的 results 聚合出候选人档案，只跑一次
+function migrateCandidates(){
+  try{
+    if(localStorage.getItem('candidates_migrated')) return;
+    const jobs = loadJobs();
+    if(!jobs.length){ localStorage.setItem('candidates_migrated','1'); return; }
+    const cands = [];
+    const map = {};
+    jobs.slice().sort((a,b)=>(a.createdAt||0)-(b.createdAt||0)).forEach(job=>{
+      (job.batches||[]).slice().sort((a,b)=>(a.createdAt||0)-(b.createdAt||0)).forEach(batch=>{
+        (batch.results||[]).forEach(r=>{
+          const key = candKey(r);
+          const src = { jobId:job.id, jobName:job.name, batchId:batch.id, batchTime:batch.createdAt, score:r.score, comment:r.comment, status:r.status||'' };
+          if(map[key] === undefined){
+            map[key] = cands.length;
+            cands.push({ id:uid(), key, name:r.name, candidateId:r.candidateId||'', contacts:parseContacts(r.candidateId, r.text||''),
+              status:mapStage(r.status), tags:[], notes:[], interviews:[], reminderAt:0, sources:[src],
+              latest:{score:r.score, comment:r.comment, summary:(r.text||'').slice(0,200), ts:batch.createdAt, jobId:job.id, jobName:job.name},
+              createdAt:batch.createdAt, updatedAt:batch.createdAt });
+          } else {
+            const c = cands[map[key]];
+            c.name = r.name || c.name;
+            if(r.candidateId && !c.candidateId){ c.candidateId = r.candidateId; c.key = key; }
+            if(r.candidateId) c.contacts = mergeContacts(c.contacts, parseContacts(r.candidateId, r.text||''));
+            c.sources.push(src);
+            if(batch.createdAt > (c.latest.ts||0)) c.latest = {score:r.score, comment:r.comment, summary:(r.text||'').slice(0,200), ts:batch.createdAt, jobId:job.id, jobName:job.name};
+            if(r.status==='pass') c.status = 'rejected';
+          }
+        });
+      });
+    });
+    // 第二遍：把无联系方式的 n:姓名 档案合并进同名的有联系方式档案，避免同一人两条
+    const merged = [];
+    const contactByName = {};
+    cands.forEach(c=>{ if(c.candidateId) contactByName[c.name] = c; });
+    cands.forEach(c=>{
+      if(c.candidateId){ merged.push(c); return; }
+      const target = contactByName[c.name];
+      if(target){
+        target.sources = target.sources.concat(c.sources);
+        if((c.latest.ts||0) > (target.latest.ts||0)) target.latest = c.latest;
+        target.updatedAt = Math.max(target.updatedAt||0, c.updatedAt||0);
+      } else {
+        merged.push(c);
+      }
+    });
+    localStorage.setItem('candidates', JSON.stringify(merged));
+    localStorage.setItem('candidates_updated_at', String(Date.now()));
+    localStorage.setItem('candidates_migrated','1');
+  }catch(e){ console.error('[migrateCandidates]', e); }
+}
+
 function uid(){ return 'x'+Date.now().toString(36)+Math.random().toString(36).slice(2,7); }
 function fmtDate(ts){
   const d = new Date(ts);
@@ -496,10 +644,14 @@ function trackBatch(n){
 function toast(msg){ const t=$('toast'); t.textContent=msg; t.classList.add('show'); setTimeout(()=>t.classList.remove('show'), 2500); }
 function escapeHtml(s){ return String(s||'').replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 
+let pageScroll = {};
 function showPage(name){
+  // 切走前记住当前页面的滚动位置，切回时恢复，避免每次回到顶部
+  const cur = document.querySelector('.page.active');
+  if(cur) pageScroll[cur.id] = window.scrollY;
   document.querySelectorAll('.page').forEach(p=>p.classList.remove('active'));
   $('page-'+name).classList.add('active');
-  window.scrollTo(0,0);
+  window.scrollTo(0, pageScroll['page-'+name] || 0);
 }
 function goHome(){ flushJobNote(); renderJobs(); showPage('home'); }
 function goNew(){ showPage('new'); }
@@ -656,7 +808,10 @@ function batchDelJobs(){
   if(!state.selectIds.length){ toast('请先选择岗位'); return; }
   if(!confirm('确定删除选中的 '+state.selectIds.length+' 个岗位及所有筛选记录？')) return;
   let jobs = loadJobs();
+  const t = loadTombstones();
+  state.selectIds.forEach(id=>{ t.jobs[id] = Date.now(); });
   jobs = jobs.filter(j=>state.selectIds.indexOf(j.id)<0);
+  saveTombstones(t);
   saveJobs(jobs);
   state.selectIds = [];
   renderJobs();
@@ -669,7 +824,7 @@ function createJob(){
   const jd = $('job-jd').value.trim();
   if(!name){ toast('请填写岗位名称'); return; }
   if(!jd){ toast('请粘贴岗位 JD'); return; }
-  const job = { id:uid(), name, jd, note:'', createdAt:Date.now(), batches:[] };
+  const job = { id:uid(), name, jd, note:'', createdAt:Date.now(), updatedAt:Date.now(), batches:[] };
   const jobs = loadJobs();
   jobs.unshift(job);
   saveJobs(jobs);
@@ -681,6 +836,9 @@ function delJob(id){
   if(!confirm('确定删除这个岗位及它的所有筛选记录？')) return;
   let jobs = loadJobs();
   jobs = jobs.filter(j=>j.id!==id);
+  const t = loadTombstones();
+  t.jobs[id] = Date.now();
+  saveTombstones(t);
   saveJobs(jobs);
   renderJobs();
   toast('岗位已删除');
@@ -723,9 +881,7 @@ function saveJd(){
   const jd = $('job-jd-edit').value.trim();
   if(!jd){ toast('JD 不能为空'); return; }
   job.jd = jd;
-  const jobs = loadJobs();
-  const idx = jobs.findIndex(j=>j.id===job.id);
-  if(idx>=0){ jobs[idx]=job; saveJobs(jobs); }
+  persistJob(job);
   $('job-jd-view').textContent = jd;
   toggleEditJd(false);
   toast('JD 已更新');
@@ -812,9 +968,7 @@ async function aiAnalyzeJd(){
     let groups = await analyzeJdApi(job.jd);
     if(!groups) groups = localAnalyze(job.jd);
     job.jdAnalysis = { groups };
-    const jobs = loadJobs();
-    const idx = jobs.findIndex(j=>j.id===job.id);
-    if(idx>=0){ jobs[idx]=job; saveJobs(jobs); }
+    persistJob(job);
     renderJdAnalysis(job);
     toast('拆解完成，可直接编辑');
   }catch(e){
@@ -859,9 +1013,7 @@ function saveJdAnalysis(){
   }).filter(g=>g.items.length);
   if(!groups.length){ toast('还没有内容可保存'); return; }
   job.jdAnalysis = { groups };
-  const jobs = loadJobs();
-  const idx = jobs.findIndex(j=>j.id===job.id);
-  if(idx>=0){ jobs[idx]=job; saveJobs(jobs); }
+  persistJob(job);
   toast('已保存');
 }
 function getDeepSeekKey(){
@@ -869,6 +1021,7 @@ function getDeepSeekKey(){
   return enc ? atob(enc) : (localStorage.getItem('deepseek_key')||'');
 }
 function persistJob(job){
+  touchJob(job);
   const jobs = loadJobs();
   const idx = jobs.findIndex(j=>j.id===job.id);
   if(idx>=0){ jobs[idx]=job; saveJobs(jobs); }
@@ -1131,6 +1284,7 @@ function delBatch(jobId, batchId){
   const job = jobs.find(j=>j.id===jobId);
   if(!job) return;
   job.batches = (job.batches||[]).filter(b=>b.id!==batchId);
+  touchJob(job);
   saveJobs(jobs);
   if(state.currentJobId === jobId) renderHistory(job);
   toast('筛选记录已删除');
@@ -1324,9 +1478,11 @@ async function startMatch(){
   };
   job.batches = job.batches || [];
   job.batches.push(batch);
+  touchJob(job);
   const jobs = loadJobs();
   const idx = jobs.findIndex(j=>j.id===job.id);
   if(idx>=0){ jobs[idx] = job; saveJobs(jobs); }
+  upsertCandidates(state.results, job, batch);
   trackBatch(state.results.length);
   state.currentBatchId = batch.id;
 
@@ -1388,9 +1544,27 @@ function setCandStatus(idx, status){
   const batch = (job.batches||[]).find(b=>b.id===state.currentBatchId);
   if(!batch || !batch.results[idx]) return;
   batch.results[idx].status = status;
+  touchJob(job);
   const jobs = loadJobs();
   const jIdx = jobs.findIndex(j=>j.id===job.id);
   if(jIdx>=0){ jobs[jIdx]=job; saveJobs(jobs); }
+  // 顺带同步候选人档案：记录来源状态 + 调整跟进阶段（推进→待联系，淘汰→已淘汰，重置不动进度）
+  const c = getCandidateForResult(state.results[idx]);
+  if(c){
+    const cands = loadCandidates();
+    const cc = cands.find(x=>x.id===c.id);
+    if(cc){
+      const src = (cc.sources||[]).find(s=>s.jobId===job.id && s.batchId===batch.id);
+      if(src) src.status = status;
+      if(status === 'push'){
+        if(!cc.status || cc.status === 'rejected') cc.status = 'new';
+      } else if(status === 'pass'){
+        cc.status = 'rejected';
+      }
+      cc.updatedAt = Date.now();
+      saveCandidates(cands);
+    }
+  }
 }
 
 /* ===== 批次间候选人去重 ===== */
@@ -1549,6 +1723,161 @@ function openDetail(idx){
   showPage('detail');
 }
 
+/* ===== 候选人跟进（独立页） ===== */
+function currentCandidate(){
+  return loadCandidates().find(x=>x.id===state.currentCandidateId) || null;
+}
+// 统一改档案入口：找到当前候选人档案 → 执行 fn → 落盘
+function followupMutate(fn){
+  const c = currentCandidate();
+  if(!c) return;
+  const cands = loadCandidates();
+  const cc = cands.find(x=>x.id===c.id);
+  if(!cc) return;
+  fn(cc);
+  cc.updatedAt = Date.now();
+  saveCandidates(cands);
+}
+function toLocalInput(ts){
+  const d = new Date(ts);
+  const p = n=>String(n).padStart(2,'0');
+  return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+'T'+p(d.getHours())+':'+p(d.getMinutes());
+}
+// 被「推进」过的候选人 = 档案来源里有 status==='push' 的记录
+function getFollowupCandidates(){
+  return loadCandidates().filter(c => (c.sources||[]).some(s=>s.status==='push'));
+}
+function latestPushedSource(c){
+  const pushed = (c.sources||[]).filter(s=>s.status==='push').sort((a,b)=>(b.batchTime||0)-(a.batchTime||0));
+  return pushed[0] || null;
+}
+function followupRank(c){
+  return ['new','contacted','interview','offer'].indexOf(c.status)>=0 ? 0 : 1;
+}
+function renderFollowupList(){
+  const list = getFollowupCandidates().sort((a,b)=>{
+    const ra = followupRank(a), rb = followupRank(b);
+    if(ra!==rb) return ra-rb;
+    return (b.updatedAt||0)-(a.updatedAt||0);
+  });
+  $('followup-count').textContent = list.length ? ('共 '+list.length+' 位候选人') : '';
+  if(!list.length){
+    $('followup-list').innerHTML = '<div class="followup-empty">还没有跟进中的候选人。在筛选结果里点「🔥 推进」，该候选人会自动进入这里。</div>';
+    return;
+  }
+  $('followup-list').innerHTML = list.map(c=>{
+    const contact = c.contacts || {};
+    const src = latestPushedSource(c);
+    const meta = [];
+    if(contact.email||contact.phone) meta.push(contact.email||contact.phone);
+    meta.push('面试 '+(c.interviews||[]).length+' 轮 · 备注 '+(c.notes||[]).length+' 条');
+    return '<div class="cand-card" style="cursor:pointer" onclick="openFollowupDetail(\''+c.id+'\')">'+
+      '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">'+
+        '<b style="font-size:16px">'+escapeHtml(c.name)+'</b>'+
+        '<span class="stage-chip on" data-stage="'+c.status+'">'+STAGE_LABEL[c.status]+'</span>'+
+        '<span class="sub" style="margin:0;margin-left:auto">'+escapeHtml(src?src.jobName:'')+(src?' · '+(src.score||0)+'分':'')+'</span>'+
+      '</div>'+
+      '<div class="sub" style="margin-top:6px">'+escapeHtml(meta.join(' · '))+'</div>'+
+      '</div>';
+  }).join('');
+}
+function goFollowup(){
+  renderFollowupList();
+  showPage('followup');
+}
+function openFollowupDetail(candId){
+  state.currentCandidateId = candId;
+  renderFollowupDetail();
+  showPage('followup-detail');
+}
+function setCandStage(stage){
+  followupMutate(c=>{ c.status = stage; });
+  renderFollowupDetail();
+}
+function addInterview(){
+  followupMutate(c=>{
+    const dateVal = $('iv-date') && $('iv-date').value;
+    const date = dateVal ? new Date(dateVal+'T00:00:00').getTime() : Date.now();
+    const result = ($('iv-result') && $('iv-result').value.trim()) || '';
+    c.interviews = c.interviews || [];
+    c.interviews.push({ id:uid(), date, result, note:'' });
+  });
+  renderFollowupDetail();
+}
+function delInterview(id){
+  followupMutate(c=>{ c.interviews = (c.interviews||[]).filter(x=>x.id!==id); });
+  renderFollowupDetail();
+}
+function addCandNote(){
+  const text = $('note-input') && $('note-input').value.trim();
+  if(!text) return;
+  followupMutate(c=>{ c.notes = c.notes || []; c.notes.push({ id:uid(), text, ts:Date.now() }); });
+  renderFollowupDetail();
+}
+function delCandNote(id){
+  followupMutate(c=>{ c.notes = (c.notes||[]).filter(x=>x.id!==id); });
+  renderFollowupDetail();
+}
+function addCandTag(){
+  const input = $('tag-input');
+  const t = input && input.value.trim();
+  if(!t) return;
+  followupMutate(c=>{ c.tags = c.tags || []; if(c.tags.indexOf(t)<0) c.tags.push(t); });
+  renderFollowupDetail();
+}
+function removeCandTag(idx){
+  followupMutate(c=>{ c.tags.splice(idx,1); });
+  renderFollowupDetail();
+}
+function setCandReminder(){
+  const v = $('remind-input') && $('remind-input').value;
+  if(!v) return;
+  followupMutate(c=>{ c.reminderAt = new Date(v).getTime(); });
+  renderFollowupDetail();
+  toast('提醒已设置');
+}
+function clearCandReminder(){
+  followupMutate(c=>{ c.reminderAt = 0; });
+  renderFollowupDetail();
+}
+function renderFollowupDetail(){
+  const body = $('followup-detail-body');
+  const c = currentCandidate();
+  if(!c){ body.innerHTML = '<div class="followup-empty">档案不存在</div>'; return; }
+  const stageHtml = STAGES.map(s=>'<span class="stage-chip'+(c.status===s?' on':'')+'" data-stage="'+s+'" onclick="setCandStage(\''+s+'\')">'+STAGE_LABEL[s]+'</span>').join('');
+  const contact = c.contacts || {};
+  const contactHtml = (contact.email || contact.phone)
+    ? '<div class="followup-sub" style="margin-top:6px">'+(contact.email?escapeHtml(contact.email):'')+(contact.email&&contact.phone?' · ':'')+(contact.phone?escapeHtml(contact.phone):'')+'</div>' : '';
+  const tagsHtml = (c.tags||[]).map((t,i)=>'<span class="tag-chip">'+escapeHtml(t)+'<span class="tag-x" onclick="removeCandTag('+i+')">×</span></span>').join('')+
+    '<input type="text" id="tag-input" placeholder="＋ 标签，回车确认" style="width:150px;display:inline-block;margin:3px 0" onkeydown="if(event.key===\'Enter\')addCandTag()">';
+  const interviews = (c.interviews||[]).slice().sort((a,b)=>(a.date||0)-(b.date||0));
+  const intHtml = interviews.map((it,i)=>
+    '<div class="followup-row"><span class="f-text"><b>第'+(i+1)+'轮</b> · '+fmtDate(it.date)+'</span>'+
+    '<span class="followup-sub">'+escapeHtml(it.result||'待定')+'</span>'+
+    '<button class="btn-ghost btn-sm" onclick="delInterview(\''+it.id+'\')">删</button></div>').join('');
+  const notes = (c.notes||[]).slice().sort((a,b)=>(b.ts||0)-(a.ts||0));
+  const notesHtml = notes.map(n=>
+    '<div class="followup-row"><span class="f-text">'+escapeHtml(n.text)+'</span><span class="followup-sub">'+fmtDate(n.ts)+'</span>'+
+    '<button class="btn-ghost btn-sm" onclick="delCandNote(\''+n.id+'\')">删</button></div>').join('');
+  const remindHtml = '<div class="followup-row"><input type="datetime-local" id="remind-input" value="'+(c.reminderAt?toLocalInput(c.reminderAt):'')+'">'+
+    '<button class="btn-primary btn-sm" onclick="setCandReminder()">设置提醒</button>'+
+    (c.reminderAt?'<button class="btn-ghost btn-sm" onclick="clearCandReminder()">清除</button>':'')+'</div>';
+  const srcHtml = (c.sources||[]).slice().reverse().map(s=>
+    '<div class="followup-row"><span class="f-text">'+escapeHtml(s.jobName)+'</span><span class="followup-sub">'+fmtDate(s.batchTime)+' · '+s.score+'分'+(s.status==='push'?' · 已推进':'')+'</span></div>').join('');
+
+  body.innerHTML =
+    '<h1 style="margin:0 0 4px">'+escapeHtml(c.name)+'</h1>'+
+    contactHtml+
+    '<div class="label" style="margin-top:8px">状态</div><div style="display:flex;flex-wrap:wrap;gap:6px">'+stageHtml+'</div>'+
+    '<div class="label">标签</div><div>'+tagsHtml+'</div>'+
+    '<div class="label">面试轮次</div>'+(intHtml||'<div class="followup-sub">暂无，在下方加一轮</div>')+
+    '<div class="followup-row"><input type="date" id="iv-date" style="width:150px"><input type="text" id="iv-result" placeholder="结果（通过/待定/不通过）" style="width:170px"><button class="btn-ghost btn-sm" onclick="addInterview()">＋ 加一轮</button></div>'+
+    '<div class="label">跟进备注</div>'+(notesHtml||'<div class="followup-sub">暂无备注</div>')+
+    '<div class="followup-row"><textarea id="note-input" style="min-height:48px" placeholder="写点备注…"></textarea><button class="btn-primary btn-sm" onclick="addCandNote()">添加</button></div>'+
+    '<div class="label">提醒</div>'+remindHtml+
+    '<div class="label">来源岗位</div>'+(srcHtml||'<div class="followup-sub">无</div>');
+}
+
 /* ===== 设置 ===== */
 function openSettings(){
   const p = localStorage.getItem('proxy_url');
@@ -1574,7 +1903,7 @@ function saveSettings(){
   closeSettings(); toast('已保存');
 }
 function exportData(){
-  const blob = new Blob([JSON.stringify({jobs:loadJobs()}, null, 2)], {type:'application/json'});
+  const blob = new Blob([JSON.stringify({ version:2, jobs:loadJobs(), candidates:loadCandidates(), tombstones:loadTombstones() }, null, 2)], {type:'application/json'});
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = 'ai-recruiter-backup-'+fmtDate(Date.now()).replace(/[: ]/g,'-')+'.json';
@@ -1591,11 +1920,20 @@ function importData(files){
       const data = JSON.parse(reader.result);
       const jobs = Array.isArray(data) ? data : (data.jobs || []);
       if(!Array.isArray(jobs) || jobs.some(j=>!j || typeof j!=='object' || !j.id || !j.name)) throw new Error('bad');
-      if(!confirm('导入将覆盖当前 '+loadJobs().length+' 个岗位，确定继续？')) return;
+      const candidates = (data && !Array.isArray(data) && Array.isArray(data.candidates)) ? data.candidates : [];
+      const tombstones = (data && !Array.isArray(data) && data.tombstones && typeof data.tombstones==='object') ? data.tombstones : {jobs:{},candidates:{}};
+      if(!confirm('导入将覆盖当前 '+loadJobs().length+' 个岗位和 '+loadCandidates().length+' 位候选人，确定继续？')) return;
       saveJobs(jobs);
+      saveCandidates(candidates);
+      saveTombstones(tombstones);
+      // 老格式备份（无候选人）但岗位里有历史筛选 → 补跑迁移，重建候选人档案
+      if(jobs.length && !candidates.length){
+        localStorage.removeItem('candidates_migrated');
+        migrateCandidates();
+      }
       closeSettings();
       renderJobs();
-      toast('已导入 '+jobs.length+' 个岗位');
+      toast('已导入 '+jobs.length+' 个岗位、'+loadCandidates().length+' 位候选人');
     }catch(e){
       toast('导入失败：文件格式不对');
     }
@@ -1832,13 +2170,14 @@ async function gzipBytes(str){
 async function callUser(action, payload){
   const full = Object.assign({ action }, payload||{});
   let bodyStr = JSON.stringify(full);
-  // 大请求体 gzip+base64 后放进 _z，绕开云接入 ~128KB 的请求体上限
-  if(bodyStr.length > 10240){
+  // 超过 2KB 就 gzip+base64 包进 _z，绕开云接入请求体上限（云函数 unwrap 会自动还原）
+  if(bodyStr.length > 2048){
     const gz = await gzipBytes(bodyStr);
     if(gz){
       bodyStr = JSON.stringify({ action, _z: bytesToBase64(gz) });
     }
   }
+  if(bodyStr.length > 3*1024*1024){ throw new Error('数据过大（超过3MB），请导出备份'); }
   const res = await fetch(CLOUD_FN_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -1950,7 +2289,7 @@ async function syncPush(){
   const token = getToken();
   if(!token) return;
   try{
-    await callUser('push', { token, jobs: loadJobs(), updatedAt: jobsUpdatedAt() });
+    await callUser('push', { token, jobs: loadJobs(), candidates: loadCandidates(), tombstones: loadTombstones(), updatedAt: Math.max(jobsUpdatedAt(), candidatesUpdatedAt()) });
     syncRetry = 0;
     setSyncStatus('已同步');
   }catch(e){
@@ -1966,33 +2305,49 @@ async function syncPush(){
   }
 }
 
+// 按 id 合并两份数组（jobs / candidates 共用）：同 id 取 updatedAt 较新者，墓碑防删除复活
+function mergeById(localArr, cloudArr, tombstoneMap){
+  const byId = {};
+  localArr.forEach(x=>{ byId[x.id] = x; });
+  cloudArr.forEach(c=>{
+    const local = byId[c.id];
+    if(!local){
+      const delAt = (tombstoneMap && tombstoneMap[c.id]) || 0;
+      if(!(delAt >= (c.updatedAt || c.createdAt || 0))) byId[c.id] = c;
+    } else {
+      const lv = local.updatedAt || local.createdAt || 0;
+      const cv = c.updatedAt || c.createdAt || 0;
+      if(cv > lv) byId[c.id] = c;
+    }
+  });
+  return Object.values(byId);
+}
+
 async function syncReconcile(){
   const token = getToken();
   if(!token) return;
   try{
     const r = await callUser('pull', { token });
     if(!r || !r.ok) return;
-    const cloudJobs = r.jobs || [];
-    const cloudAt = r.updatedAt || 0;
-    const localJobs = loadJobs();
-    const localAt = jobsUpdatedAt();
-    if(cloudJobs.length === 0 && localJobs.length > 0){
-      await syncPush();
-    } else if(localJobs.length === 0 && cloudJobs.length > 0){
-      localStorage.setItem('jobs', JSON.stringify(cloudJobs));
-      localStorage.setItem('jobs_updated_at', String(cloudAt));
-      renderJobs();
-      setSyncStatus('已同步');
-    } else if(cloudJobs.length > 0 && localJobs.length > 0){
-      if(cloudAt > localAt){
-        localStorage.setItem('jobs', JSON.stringify(cloudJobs));
-        localStorage.setItem('jobs_updated_at', String(cloudAt));
-        renderJobs();
-        setSyncStatus('已同步');
-      } else {
-        await syncPush();
-      }
-    }
+    const localTomb = loadTombstones();
+    const cloudTomb = (r.tombstones && typeof r.tombstones==='object') ? r.tombstones : {jobs:{},candidates:{}};
+    const mergedJobs = mergeById(loadJobs(), r.jobs || [], localTomb.jobs);
+    const mergedCands = mergeById(loadCandidates(), r.candidates || [], localTomb.candidates);
+    // 墓碑取两边最大 deletedAt 合并
+    const tomb = { jobs:{}, candidates:{} };
+    const lj = localTomb.jobs || {}, cj = cloudTomb.jobs || {};
+    const lc = localTomb.candidates || {}, cc = cloudTomb.candidates || {};
+    Object.keys(Object.assign({}, lj, cj)).forEach(id=>{ tomb.jobs[id] = Math.max(lj[id]||0, cj[id]||0); });
+    Object.keys(Object.assign({}, lc, cc)).forEach(id=>{ tomb.candidates[id] = Math.max(lc[id]||0, cc[id]||0); });
+
+    localStorage.setItem('jobs', JSON.stringify(mergedJobs));
+    localStorage.setItem('jobs_updated_at', String(Date.now()));
+    localStorage.setItem('candidates', JSON.stringify(mergedCands));
+    localStorage.setItem('candidates_updated_at', String(Date.now()));
+    localStorage.setItem('tombstones', JSON.stringify(tomb));
+    renderJobs();
+    setSyncStatus('已同步');
+    await syncPush();
   }catch(e){ console.error('[syncReconcile] 失败', e); setSyncStatus('同步失败：'+errText(e), true); }
 }
 
@@ -2019,13 +2374,14 @@ window.addEventListener('pagehide', function(){
   fetch(CLOUD_FN_URL, {
     method:'POST',
     headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({ action:'push', token:getToken(), jobs:loadJobs(), updatedAt:jobsUpdatedAt() }),
+    body: JSON.stringify({ action:'push', token:getToken(), jobs:loadJobs(), candidates:loadCandidates(), tombstones:loadTombstones(), updatedAt:Math.max(jobsUpdatedAt(), candidatesUpdatedAt()) }),
     keepalive: true
   }).catch(()=>{});
 });
 
 trackVisit();
 renderJobs();
+migrateCandidates();
 initAuth();
 console.log('AI招聘助手 v2.1 loaded');
 </script>

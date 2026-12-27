@@ -99,16 +99,20 @@ async function handle(action, input) {
       const s = await getSession(input.token);
       if (!s) return { ok: false, err: '未登录' };
       const d = await readJSON(`acc/userdata/${s.username}.json`);
-      if (!d) return { ok: true, jobs: [], updatedAt: 0 };
-      return { ok: true, jobs: d.jobs || [], updatedAt: d.updatedAt || 0 };
+      if (!d) return { ok: true, jobs: [], candidates: [], tombstones: {jobs:{},candidates:{}}, updatedAt: 0 };
+      return { ok: true, jobs: d.jobs || [], candidates: d.candidates || [], tombstones: d.tombstones || {jobs:{},candidates:{}}, updatedAt: d.updatedAt || 0 };
     }
 
     case 'push': {
       const s = await getSession(input.token);
       if (!s) return { ok: false, err: '未登录' };
       const jobs = Array.isArray(input.jobs) ? input.jobs : [];
+      const candidates = Array.isArray(input.candidates) ? input.candidates : [];
+      const tombstones = (input.tombstones && typeof input.tombstones === 'object') ? input.tombstones : {jobs:{},candidates:{}};
       await writeJSON(`acc/userdata/${s.username}.json`, {
         jobs,
+        candidates,
+        tombstones,
         updatedAt: input.updatedAt || Date.now()
       });
       return { ok: true };
