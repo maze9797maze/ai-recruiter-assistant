@@ -846,6 +846,7 @@ function delJob(id){
 
 /* ===== 打开岗位（每次进入清空简历） ===== */
 function openJob(id){
+  flushJobNote();
   const job = getJob(id);
   if(!job) return;
   state.currentJobId = id;
@@ -2289,19 +2290,33 @@ async function syncPush(){
   const token = getToken();
   if(!token) return;
   try{
-    await callUser('push', { token, jobs: loadJobs(), candidates: loadCandidates(), tombstones: loadTombstones(), updatedAt: Math.max(jobsUpdatedAt(), candidatesUpdatedAt()) });
-    syncRetry = 0;
-    setSyncStatus('已同步');
-  }catch(e){
-    console.error('[syncPush] 失败', e);
-    syncRetry++;
-    if(syncRetry <= 5){
-      setSyncStatus('同步失败，重试中…', true);
-      if(syncTimer) clearTimeout(syncTimer);
-      syncTimer = setTimeout(syncPush, 15000);
+    const r = await callUser('push', { token, jobs: loadJobs(), candidates: loadCandidates(), tombstones: loadTombstones(), updatedAt: Math.max(jobsUpdatedAt(), candidatesUpdatedAt()) });
+    if(r && r.ok){
+      syncRetry = 0;
+      setSyncStatus('已同步');
+    } else if(r && r.err === '未登录'){
+      // token 失效：清掉登录态，让用户重新登录
+      localStorage.removeItem('session_token');
+      localStorage.removeItem('session_user');
+      updateAccountUI();
+      showLogin();
+      setSyncStatus('');
     } else {
-      setSyncStatus('同步失败：'+errText(e), true);
+      throw new Error((r && r.err) || '同步失败');
     }
+  }catch(e){
+    const msg = errText(e);
+    console.error('[syncPush] 失败', e);
+    if(msg.indexOf('数据过大') >= 0){
+      setSyncStatus('数据过大，请导出备份', true);
+      return; // 数据超限重试也无用
+    }
+    syncRetry++;
+    const backoff = Math.min(syncRetry, 5);
+    const delay = Math.min(60000, 5000 * Math.pow(2, backoff - 1));
+    setSyncStatus('同步失败，'+Math.round(delay/1000)+'秒后重试', true);
+    if(syncTimer) clearTimeout(syncTimer);
+    syncTimer = setTimeout(syncPush, delay);
   }
 }
 
@@ -2371,12 +2386,22 @@ function initAuth(){
 
 window.addEventListener('pagehide', function(){
   if(!isLoggedIn()) return;
-  fetch(CLOUD_FN_URL, {
-    method:'POST',
-    headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({ action:'push', token:getToken(), jobs:loadJobs(), candidates:loadCandidates(), tombstones:loadTombstones(), updatedAt:Math.max(jobsUpdatedAt(), candidatesUpdatedAt()) }),
-    keepalive: true
-  }).catch(()=>{});
+  const body = JSON.stringify({ action:'push', token:getToken(), jobs:loadJobs(), candidates:loadCandidates(), tombstones:loadTombstones(), updatedAt:Math.max(jobsUpdatedAt(), candidatesUpdatedAt()) });
+  // sendBeacon 页面卸载后更可靠，但有约 60KB 上限；大数据退回 keepalive（本地已持久化，下次打开会补同步）
+  if(navigator.sendBeacon && body.length < 60000){
+    navigator.sendBeacon(CLOUD_FN_URL, new Blob([body], {type:'application/json'}));
+  } else {
+    fetch(CLOUD_FN_URL, { method:'POST', headers:{'Content-Type':'application/json'}, body, keepalive:true }).catch(()=>{});
+  }
+});
+
+// 回到前台时拉一次云端合并，避免两台设备改完彼此看不到
+let visibilityTimer = null;
+document.addEventListener('visibilitychange', function(){
+  if(document.visibilityState === 'visible' && isLoggedIn()){
+    if(visibilityTimer) clearTimeout(visibilityTimer);
+    visibilityTimer = setTimeout(()=>{ flushJobNote(); syncReconcile(); }, 800);
+  }
 });
 
 trackVisit();
